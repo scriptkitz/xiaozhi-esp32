@@ -1,10 +1,17 @@
+// SNC73200 no-display board:
+//   - Xiaozhi voice assistant (xiaozi cloud) + WakeNet
+//   - 73200 audio via TOMX v3.1 (0x5362 SPK / 0x5363 MIC) using TomSpiBridge/TomSpiAudioCodec
+//   - Original 73200 interactions (0x4530/0x5330/0x5340/0x4540 ...) via TomSpiBridge::RawXfer
+//   - smarttoy cloud module (login / content sync / Socket.IO / optional ESP32 OTA)
+
 #include "wifi_board.h"
-#include "sonix_audio_codec.h"
-#include "sonix_link.h"
-#include "smarttoy_cloud.h"
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "smarttoy_cloud.h"
+#include "sonix_link.h"
+#include "tom_spi_audio_codec.h"
+#include "tom_spi_bridge.h"
 
 #include <esp_log.h>
 #include <esp_system.h>
@@ -18,9 +25,7 @@
 
 namespace {
 
-/* 73200 -> ESP32 downlink command (0x4530): "<channel><text>".
- * Original firmware ran these through its script/activity engine; keep it
- * observable so the SPI link behaviour stays visible in logs. */
+/* 73200 -> ESP32 downlink command (0x4530): "<channel><text>". */
 void OnSonixActivity(int ch, const char* text) {
     ESP_LOGI(TAG, "73200 activity ch=%d: %s", ch, text ? text : "");
 }
@@ -32,9 +37,7 @@ void OnSonixFactoryReset() {
     esp_restart();
 }
 
-/* Heartbeat status byte +15 == 1: 73200 says an update is available.
- * The original firmware started its OTA/content task here; the smarttoy
- * cloud module debounces repeated requests and re-checks the cloud. */
+/* Heartbeat status byte 15 == 1: 73200 says an update is available. */
 void OnSonixUpdateAvailable() {
     smarttoy::RequestUpdateCheck(false);
 }
@@ -47,14 +50,10 @@ void OnSmarttoyActivity(const std::string& name, const std::string& data) {
     }
 }
 
-/* Socket.IO downlink updateProfileJson. The socket module has already stored
- * the JSON in NVS (smarttoy/profiles_json); nothing else is required for now. */
 void OnSmarttoyProfile(const std::string& json) {
     ESP_LOGI(TAG, "smarttoy profile updated: %s", json.c_str());
 }
 
-/* Socket.IO downlink ssid + password: same effect as the original firmware's
- * wifi reconfiguration, using xiaozhi's SSID manager + station restart. */
 void OnSmarttoyWifi(const std::string& ssid, const std::string& password) {
     ESP_LOGW(TAG, "smarttoy app pushed WiFi credentials for '%s'", ssid.c_str());
     SsidManager::GetInstance().AddSsid(ssid, password);
@@ -81,35 +80,34 @@ private:
         });
     }
 
-    void InitializeSonix() {
-        esp_err_t err = sonix_link_init();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "sonix_link_init failed: %s", esp_err_to_name(err));
-            return;
-        }
-        sonix_callbacks_t cbs = {};
-        cbs.on_activity = OnSonixActivity;
-        cbs.on_factory_reset = OnSonixFactoryReset;
-        cbs.on_update_available = OnSonixUpdateAvailable;
-        sonix_set_callbacks(&cbs);
-        sonix_start_tasks();
+    void InitializeSonixAndCloud() {
+        auto& bridge = TomSpiBridge::GetInstance();
+
+        // 73200 events (heartbeat piggyback / 0x6464 / update flag)
+        bridge.SetSonixEventCallback([](int ch, const std::string& text) {
+            OnSonixActivity(ch, text.c_str());
+        });
+        bridge.SetFactoryResetCallback([]() { OnSonixFactoryReset(); });
+        bridge.SetUpdateAvailableCallback([]() { OnSonixUpdateAvailable(); });
+
+        // 本板无屏/常供电：不让 Bridge 的空闲任务自动关机
+        bridge.SetAutoOffBusyCallback([]() { return true; });
+        bridge.Initialize();
 
         smarttoy::Callbacks smart_cbs;
         smart_cbs.on_activity = OnSmarttoyActivity;
         smart_cbs.on_update_profile = OnSmarttoyProfile;
         smart_cbs.on_wifi_credentials = OnSmarttoyWifi;
         smarttoy::Init(smart_cbs);
-        ESP_LOGI(TAG, "SNC73200 SPI link ready (no display, audio bridge via 0x4580/0x4581)");
+        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy ready (no display, TOMX 0x5362/0x5363 audio)");
     }
 
 public:
     Snc73200Board() : WifiBoard(), boot_button_(BOOT_BUTTON_GPIO) {
         InitializeButtons();
-        InitializeSonix();
+        InitializeSonixAndCloud();
     }
 
-    /* Forward network events to the smarttoy cloud module (login / content
-     * sync / Socket.IO reconnect) while keeping Application's callback. */
     void SetNetworkEventCallback(NetworkEventCallback callback) override {
         WifiBoard::SetNetworkEventCallback(
             [callback](NetworkEvent event, const std::string& data) {
@@ -125,7 +123,7 @@ public:
     }
 
     AudioCodec* GetAudioCodec() override {
-        static SonixAudioCodec audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE);
+        static TomSpiAudioCodec audio_codec;
         return &audio_codec;
     }
 

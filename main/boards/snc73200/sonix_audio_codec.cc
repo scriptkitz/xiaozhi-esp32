@@ -12,7 +12,7 @@
 
 namespace {
 constexpr uint32_t kMicRingBytes = 16 * 1024;   // ~0.5 s @ 16 kHz mono s16
-constexpr uint32_t kOutRingBytes = 16 * 1024;   // ~0.37 s @ 22.05 kHz mono s16
+constexpr uint32_t kOutRingBytes = 16 * 1024;   // ~0.5 s @ 16 kHz mono s16
 constexpr uint32_t kXferPeriodMs = 30;          // keepalive / pacing period
 constexpr int kReadTimeoutMs = 150;
 constexpr int kWriteTimeoutMs = 500;
@@ -274,7 +274,7 @@ int SonixAudioCodec::Write(const int16_t* data, int samples) {
     int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(kWriteTimeoutMs) * 1000;
 
     /* Pace playback by waiting until the ring has room for the whole block.
-     * PumpTask drains at 22050 Hz; if the SPI bridge is dead we time out and
+     * PumpTask drains at 16 kHz; if the SPI bridge is dead we time out and
      * drop instead of stalling the xiaozhi output task forever. */
     for (;;) {
         uint32_t free_bytes = 0;
@@ -336,7 +336,7 @@ void SonixAudioCodec::PumpTask() {
     uint32_t errors = 0;
     int64_t last_us = esp_timer_get_time();
     int64_t last_tx_us = 0;
-    /* Allow one initial burst (~93 ms) so TTS starts promptly, then pace at 44.1 KB/s. */
+    /* Allow one initial burst (~128 ms) so TTS starts promptly, then pace at 32 KB/s (16k mono s16). */
     int32_t budget_bytes = SONIX_AUDIO_FRAME_MAX;
     const int32_t budget_cap = SONIX_AUDIO_FRAME_MAX * 2;
 

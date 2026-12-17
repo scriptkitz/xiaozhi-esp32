@@ -4,7 +4,7 @@
  * 2026-12-15 逐条命令复核后重写。总线角色：73200 = SPI 主机，ESP32 = SPI 从机
  * （原厂 ESP32 用 esp-idf spi_slave 驱动；见 esp32_sonix_protocol.md §1/§2）。
  *
- * 帧：55 AA | plen | cmd | rlen | payload（小端）
+ * 帧：AA 55 | plen | cmd | rlen | payload（小端；magic 字 0x55AA 的 LE 字节）
  *   - rlen 字段必须写“期望回包长度”：普通 0x80，0x4533/34/41/42 为 0x7F8；
  *     73200 把它当初始 reply_len（写 0 就收不到回包）。
  *   - 73200 读 payload 按 4 字节对齐；回包从 rx + 8 + plen + pad 开始；
@@ -39,6 +39,16 @@ static SemaphoreHandle_t   s_mutex;
 static uint8_t            *s_tx;      /* DMA 可访问；8 + plen + rlen */
 static uint8_t            *s_rx;
 static size_t              s_buf_size;
+
+/* 有界 SPI 等待 + 重新回收上一次超时事务（照 TomOne-V27 U4）。
+ * - spi_slave_queue_trans / get_trans_result 不用 portMAX_DELAY；
+ * - 超时后 s_in_flight 保持 true，下一次事务前先 reap 旧事务（IDF 6.1 无 queue_reset）；
+ * - s_trans 必须常驻（超时返回时事务仍可能被 DMA 使用，不能放在函数栈上）；
+ * - 以上字段只在持有 s_mutex（sonix_lock）时访问。 */
+static spi_slave_transaction_t s_trans;
+static bool     s_in_flight;
+static bool     s_link_down;
+static uint16_t s_inflight_cmd;
 
 /* 音频事务临时缓冲：不在任务栈上放 4KB 数组（由 sonix_lock 串行化访问） */
 static uint8_t             s_audio_req[8 + SONIX_AUDIO_FRAME_MAX];
@@ -190,6 +200,8 @@ esp_err_t sonix_link_init(void)
     if (!s_mutex) {
         return ESP_ERR_NO_MEM;
     }
+    s_in_flight = false;
+    s_link_down = false;
 
     /* 握手输出脚：空闲为高 */
     gpio_config_t io = {
@@ -244,6 +256,11 @@ void sonix_set_script_callback(sonix_script_cb_t cb)     { s_script_cb = cb; }
 void sonix_lock(void)   { if (s_mutex) xSemaphoreTakeRecursive(s_mutex, portMAX_DELAY); }
 void sonix_unlock(void) { if (s_mutex) xSemaphoreGiveRecursive(s_mutex); }
 
+bool sonix_link_is_down(void)
+{
+    return s_link_down;
+}
+
 /* ------------------------------------------------------------------ */
 /* 核心事务（从机侧）                                                  */
 /* ------------------------------------------------------------------ */
@@ -269,9 +286,33 @@ static esp_err_t sonix_xfer_max(uint16_t cmd, const void *payload, uint16_t plen
 
     sonix_lock();
 
+    /* 上一次事务超时后还没回收：必须先 reap，才能安全复用 s_tx/s_rx 并入队新事务。
+     * IDF 6.1 的 spi_slave 没有 queue_reset，超时未取走的事务会占着 queue_size=1。 */
+    if (s_in_flight) {
+        spi_slave_transaction_t *done = NULL;
+        esp_err_t rret = spi_slave_get_trans_result(SONIX_SPI_HOST, &done,
+                                                    pdMS_TO_TICKS(SONIX_SPI_REAP_TIMEOUT_MS));
+        if (rret != ESP_OK) {
+            s_link_down = true;
+            sonix_unlock();
+            ESP_LOGD(TAG, "reap in-flight cmd=0x%04X failed: %s",
+                     s_inflight_cmd, esp_err_to_name(rret));
+            return rret;
+        }
+        s_in_flight = false;
+        if (s_link_down) {
+            s_link_down = false;
+            ESP_LOGI(TAG, "SPI link recovered (reaped stale cmd=0x%04X)", s_inflight_cmd);
+        } else {
+            ESP_LOGD(TAG, "reaped late reply cmd=0x%04X (discarded)", s_inflight_cmd);
+        }
+    }
+
     memset(s_tx, 0, total);
-    s_tx[0] = 0x55;
-    s_tx[1] = 0xAA;
+    /* 73200 SpiFrameReceiveHandler 把前两字节按 LE 组成 u16 后与 0x55AA 比较
+     * （movw r0,#0x55aa; cmp），所以线上字节序是 AA 55（TomOne-V27 实测同款）。 */
+    s_tx[0] = 0xAA;
+    s_tx[1] = 0x55;
     put16(s_tx + 2, plen);
     put16(s_tx + 4, cmd);
     put16(s_tx + 6, rlen);            /* 必须写 rlen！73200 用它当 reply_len */
@@ -280,28 +321,45 @@ static esp_err_t sonix_xfer_max(uint16_t cmd, const void *payload, uint16_t plen
     }
     memset(s_rx, 0, total);
 
-    spi_slave_transaction_t t = {
-        .length    = total * 8,       /* 原厂：8 + plen + rlen 字节 */
-        .tx_buffer = s_tx,
-        .rx_buffer = s_rx,
-    };
+    /* 事务描述符常驻：超时返回后 DMA 仍可能写入 s_rx，不能放函数栈上 */
+    memset(&s_trans, 0, sizeof(s_trans));
+    s_trans.length    = total * 8;       /* 原厂：8 + plen + rlen 字节 */
+    s_trans.tx_buffer = s_tx;
+    s_trans.rx_buffer = s_rx;
 
-    esp_err_t err = spi_slave_queue_trans(SONIX_SPI_HOST, &t, portMAX_DELAY);
+    esp_err_t err = spi_slave_queue_trans(SONIX_SPI_HOST, &s_trans,
+                                          pdMS_TO_TICKS(SONIX_SPI_QUEUE_TIMEOUT_MS));
     if (err != ESP_OK) {
+        s_link_down = true;
         sonix_unlock();
         ESP_LOGW(TAG, "queue_trans cmd=0x%04X: %s", cmd, esp_err_to_name(err));
         return err;
     }
+    s_in_flight    = true;
+    s_inflight_cmd = cmd;
+
     /* 先武装好从机事务再拉低握手，避免 73200 抢先开时钟 */
     req_low();
     spi_slave_transaction_t *ret = NULL;
-    err = spi_slave_get_trans_result(SONIX_SPI_HOST, &ret, portMAX_DELAY);
+    err = spi_slave_get_trans_result(SONIX_SPI_HOST, &ret,
+                                     pdMS_TO_TICKS(SONIX_SPI_XFER_TIMEOUT_MS));
     req_high();
 
     if (err != ESP_OK) {
+        /* 保持 s_in_flight=true；下一次调用会先 reap。1000ms 有界等待防任务永久阻塞。 */
+        if (!s_link_down) {
+            s_link_down = true;
+            ESP_LOGW(TAG, "SPI timeout (%ums, cmd=0x%04X); mark link down (reap on next call)",
+                     SONIX_SPI_XFER_TIMEOUT_MS, cmd);
+        }
         sonix_unlock();
-        ESP_LOGW(TAG, "get_trans_result cmd=0x%04X: %s", cmd, esp_err_to_name(err));
         return err;
+    }
+
+    s_in_flight = false;
+    if (s_link_down) {
+        s_link_down = false;
+        ESP_LOGI(TAG, "SPI link recovered");
     }
 
     const uint8_t *r = s_rx + 8 + plen + pad;
@@ -1189,9 +1247,24 @@ static void heartbeat_once(void)
     }
 }
 
+int sonix_send_esp_ready(void)
+{
+    uint8_t req[8];
+    put32(req + 0, SONIX_HB_VERSION);
+    put32(req + 4, 0);
+    uint8_t rep[SONIX_CMD_MAX];
+    uint16_t rlen = 0;
+    if (sonix_xfer(SONIX_CMD_MISC, req, 8, rep, 0x80, &rlen) != ESP_OK) {
+        return -1;
+    }
+    ESP_LOGI(TAG, "ESP ready (0x5354) sent");
+    return 0;
+}
+
 static void sonix_event_task(void *arg)
 {
     (void)arg;
+    sonix_send_esp_ready();
     while (1) {
         heartbeat_once();
         vTaskDelay(pdMS_TO_TICKS(100));

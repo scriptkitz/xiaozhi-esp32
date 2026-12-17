@@ -13,7 +13,7 @@
  * AudioCodec bridged to the SNC73200 audio subsystem over SPI (0x4580/0x4581).
  *
  * Uplink   : 16 kHz / mono / s16le  <- 73200 mic ring   (Read)
- * Downlink : 22.05 kHz / mono / s16le -> 73200 out ring (Write)
+ * Downlink : 16 kHz / mono / s16le -> 73200 out ring   (Write)
  *
  * One PumpTask performs half-duplex-free SPI transactions (down + up in the
  * same 0x4580 frame). If the 73200 audio_svc stub is absent the codec stays in
@@ -21,7 +21,7 @@
  */
 class SonixAudioCodec : public AudioCodec {
 public:
-    explicit SonixAudioCodec(int input_sample_rate = 16000, int output_sample_rate = 22050);
+    explicit SonixAudioCodec(int input_sample_rate = 16000, int output_sample_rate = 16000);
     ~SonixAudioCodec() override;
 
     void Start() override;

@@ -15,14 +15,16 @@
  *
  *   事务节奏也由 73200 掌握：
  *     - ESP32 把一帧放进从机缓冲（spi_slave_queue_trans）后把 REQ 拉低；
- *     - 73200 主循环（约 10ms 一次）读到自己的握手脚为低才发起一次 SPI 事务，
- *       而且两次事务之间至少间隔 **500ms**（SpiFrameReceiveHandler 的冷却计数）；
+ *     - 73200 主循环（约 10ms 一次）读到自己的握手脚为低才发起一次 SPI 事务
+ *       （**不存在 500ms 冷却**：0x60093918 的 500 tick 比较只置标志、不拦帧，TomOne-V27 同底包实机验证）；
  *     - 73200 先读 8 字节帧头 + align4(plen) 字节 payload，dispatch 处理完再写回
  *       align4(reply_len) 字节；ESP32 结束后把 REQ 拉高。
- *   所以本文件的 sonix_xfer() 是阻塞的：等 73200 来“取件”+“回件”，最坏 ~500ms。
+ *   所以本文件的 sonix_xfer() 是阻塞的：等 73200 来“取件”+“回件”，正常 10~30ms。
+ *   为防止 73200 掉时钟/离线时任务永久挂死，get_trans_result 有界等待 1000ms（照 TomOne-V27 U4），
+ *   超时后保留 in-flight 标记，下一次事务前先 reap 旧事务（见 sonix_link_is_down()）。
  *
  * 帧格式（73200 主机视角，小端）：
- *   55 AA | plen(u16) | cmd(u16) | rlen(u16) | payload[plen]
+ *   AA 55 | plen(u16) | cmd(u16) | rlen(u16) | payload[plen]   (magic 字 0x55AA LE)
  *     - plen 最大 0x4070（73200 会截断），payload 从 buf[0] 起（帧头被第二次读覆盖）
  *     - rlen 是 ESP32 期望的回包长度，73200 把它当初始 reply_len：
  *         0x80  普通命令
@@ -37,7 +39,7 @@
  *     sonix_link_init();
  *     sonix_start_tasks();          // 心跳/下行收包任务
  *
- *     sonix_say("hello");           // 同步，说完才返回（阻塞，内部每 ~500ms 一次事务）
+ *     sonix_say("hello");           // 同步，说完才返回（阻塞，正常 10~30ms 一次事务）
  *     sonix_animate("WAKE", 1, 0);
  *     sonix_play_effect("ding");
  *     const char *word = sonix_listen_for("hello|hi", 10);
@@ -91,6 +93,18 @@ extern "C" {
 /* 73200 硬限制：单帧 payload 0x4070；0x4088 是原厂对总长的上限（wifi 已连时） */
 #define SONIX_HW_PLEN_MAX 0x4070
 
+/* SPI 事务有界等待（照 TomOne-V27 U4）：queue/reap 100ms，取结果 1000ms。
+ * 73200 掉时钟时不再用 portMAX_DELAY 永久卡死；超时后由下一次事务自动 reap。 */
+#ifndef SONIX_SPI_QUEUE_TIMEOUT_MS
+#define SONIX_SPI_QUEUE_TIMEOUT_MS 100
+#endif
+#ifndef SONIX_SPI_REAP_TIMEOUT_MS
+#define SONIX_SPI_REAP_TIMEOUT_MS  100
+#endif
+#ifndef SONIX_SPI_XFER_TIMEOUT_MS
+#define SONIX_SPI_XFER_TIMEOUT_MS  1000
+#endif
+
 /* ------------------------------------------------------------------ *
  * 命令字（2026-12-15 对 73200 SpiCommandDispatch @ 0x600255C0 复核）
  *
@@ -121,7 +135,7 @@ extern "C" {
 #define SONIX_CMD_FW_DATA       0x5341  /* 上行：固件包数据块（首块前 4 字节=长度头 H） */
 #define SONIX_CMD_FW_END        0x5342  /* 上行：固件包结束（payload=u32 逐字节和） */
 #define SONIX_CMD_HEARTBEAT     0x5353  /* 上行：心跳/状态轮询（8 字节） */
-#define SONIX_CMD_MISC          0x5354  /* 上行：杂项（73200 置标志，原厂 ESP32 从不发，勿用） */
+#define SONIX_CMD_MISC          0x5354  /* 上行：ESP ready 通知（73200 置 0x30000232=1，打印 "0x5354 received"；TomOne-V27 启动时发） */
 #define SONIX_CMD_FACTORY_RESET 0x6464  /* 下行通知：恢复出厂设置（64 64 DE AD） */
 
 /* 注入的槽外 flash 读写命令（需 B 槽打 flash_svc 补丁，见 flash_write_cmd.md） */
@@ -155,6 +169,9 @@ void      sonix_start_tasks(void);
 /** 暂停/恢复 SPI 访问（递归锁；同一任务内可嵌套）。 */
 void      sonix_lock(void);
 void      sonix_unlock(void);
+/** 最近一次 SPI 事务是否处于超时/队列失败状态（链路 down）。
+ *  1000ms 有界等待失败后置 true；之后成功收到回包或成功 reap 旧事务时清除。 */
+bool      sonix_link_is_down(void);
 
 /* ------------------------------------------------------------------ *
  * 原子事务（底层，一般不用直接调）
@@ -250,6 +267,9 @@ esp_err_t sonix_push_file(const char *name, const uint8_t *data, size_t len);
  *  注意 name 必须以 ".sfw" 结尾且长度 ≤64。 */
 esp_err_t sonix_push_firmware(const char *name, const uint8_t *sfw, size_t len);
 
+/** 通知 73200 "ESP ready"（0x5354 + 8 字节心跳负载）；启动时发一次即可（TomOne-V27 同款）。 */
+int sonix_send_esp_ready(void);
+
 /** 上报更新进度（updateStatus(n)，n 0..8）。 */
 int sonix_update_status(int step);
 
@@ -261,7 +281,7 @@ int sonix_wifi_status(int state);
  *
  * 地址范围：0x600F0000–0x601DFFFF（960KB，全 FF，不参与槽 CRC）。
  * status: 0 成功 / 1 参数非法 / 2 擦写失败 / 3 求和校验不符。
- * 注意：BEGIN 要擦除整段（4KB 扇区），分块限制 0x2000；每次事务最多等 ~500ms。
+ * 注意：BEGIN 要擦除整段（4KB 扇区），分块限制 0x2000；每次事务有界等待 1000ms。
  * ------------------------------------------------------------------ */
 esp_err_t sonix_flash_begin(uint32_t addr, uint32_t len);
 /** 写一块：addr 4 字节对齐、len 为 4 的倍数，内部按 0x2000 分块。 */
@@ -299,14 +319,15 @@ void sonix_set_script_callback(sonix_script_cb_t cb);
 /* ------------------------------------------------------------------ *
  * 音频桥（0x4580 AUDIO_XFER / 0x4581 AUDIO_CTRL）
  *
- * 需要 73200 侧打注入补丁（inject/audio_svc.c）并把 500ms 冷却门控去掉；
- * 未打补丁时 0x4580/0x4581 会得到无效回包，上层应按降级处理（静音）。
+ * 需要 73200 侧注入 audio_svc（inject/audio_svc.c，直控 SNAUD01、16k 双向）；
+ * **不需要去冷却补丁**（原厂不存在 500ms 事务冷却，见 esp32_sonix_protocol.md）。
+ * 未注入 audio_svc 时 0x4580/0x4581 会得到无效回包，上层应按降级处理（静音）。
  *
  * 0x4580 请求 payload（plen = 8 + dlen，dlen 为 4 的倍数且 <= 4096）：
  *   +0 u16 seq | +2 u16 dlen | +4 u16 flags | +6 u16 rsv | +8 ddata...
  * 0x4580 回包（rlen 固定填 8 + 4096 = 4104，有效长度按头里的 ulen）：
  *   +0 u16 cmd(0x4580) | +2 u16 seq | +4 u16 ulen | +6 u16 status | +8 udata...
- *   ddata = s16le mono @22050（下行 TTS）；udata = s16le mono @16000（上行 MIC）。
+ *   ddata = s16le mono @16000（下行 TTS）；udata = s16le mono @16000（上行 MIC）。
  *   status: bit0 OUT_RUN, bit1 OUT_UNDERRUN, bit2 MIC_OVERFLOW,
  *           bit3 OUT_DROP, bit4 MIC_STALE, bits8..15 下行环水位(已用/256)。
  *
@@ -320,7 +341,7 @@ void sonix_set_script_callback(sonix_script_cb_t cb);
 #define SONIX_CMD_AUDIO_CTRL    0x4581
 #define SONIX_AUDIO_FRAME_MAX   4096
 #define SONIX_AUDIO_IN_RATE     16000
-#define SONIX_AUDIO_OUT_RATE    22050
+#define SONIX_AUDIO_OUT_RATE    16000
 
 #define SONIX_AUDIO_FLAG_STREAM_ON   (1u << 0)
 #define SONIX_AUDIO_FLAG_FLUSH_OUT   (1u << 1)

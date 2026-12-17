@@ -1,0 +1,22 @@
+{
+    "type": "snc73200",
+    "target": "esp32",
+    "builds": [
+        {
+            "name": "snc73200",
+            "sdkconfig_append": [
+                "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\"",
+                "CONFIG_SPIRAM=y",
+                "CONFIG_SPIRAM_MODE_QUAD=y",
+                "CONFIG_SPIRAM_TYPE_AUTO=y",
+                "CONFIG_SPIRAM_SPEED_40M=y",
+                "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+                "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024",
+                "CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536",
+                "CONFIG_ESP_WIFI_RX_BA_WIN=6",
+                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y"
+            ]
+        }
+    ]
+}

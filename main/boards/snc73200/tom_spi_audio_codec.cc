@@ -2,6 +2,7 @@
 #include "application.h"
 #include "board.h"
 #include "tom_spi_bridge.h"
+#include "tom_idle_face.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -238,6 +239,8 @@ int TomSpiAudioCodec::Write(const int16_t* data, int samples) {
     last_tx_us_.store(now);
 
     auto& bridge = TomSpiBridge::GetInstance();
+    // 唱歌眼（Radiant Starlight Stage）音频电平：只在 TomIdleFace arm 时统计（stride-8 均值）
+    TomIdleFace::GetInstance().FeedOutputPcmLevel(data, static_cast<size_t>(samples));
     // The App and live video controls also change volume, bypassing AudioCodec.
     if (bridge.GetHardwareVolume() == 0) {
         vTaskDelay(pdMS_TO_TICKS(std::max(1, samples / 16)));

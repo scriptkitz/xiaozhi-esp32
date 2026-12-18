@@ -8,8 +8,13 @@
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "display/display.h"
 #include "smarttoy_cloud.h"
+#include "snc73200_http.h"
+#include "snc73200_mcp.h"
 #include "sonix_link.h"
+#include "tom_idle_face.h"
+#include "tom_repeater.h"
 #include "tom_spi_audio_codec.h"
 #include "tom_spi_bridge.h"
 
@@ -21,6 +26,10 @@
 #include <wifi_manager.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #define TAG "Snc73200Board"
 
@@ -64,11 +73,42 @@ void OnSmarttoyWifi(const std::string& ssid, const std::string& password) {
     wifi.StartStation();
 }
 
+// 小智对话文本 → TomIdleFace 唱歌眼触发（原 TomOne 由 TomSync::OnUserText / OnAssistantText 完成）。
+// 没有真实屏幕 UI，仅为捕获文本事件（role="user"/"assistant"）。
+class Snc73200Display : public NoDisplay {
+public:
+    void SetChatMessage(const char* role, const char* content) override {
+        if (!role || !content || !content[0]) return;
+        if (std::strcmp(role, "user") == 0) {
+            TomIdleFace::GetInstance().FeedUserText(content);
+        } else if (std::strcmp(role, "assistant") == 0) {
+            TomIdleFace::GetInstance().FeedAssistantText(content);
+        }
+    }
+};
+
 }  // namespace
 
 class Snc73200Board : public WifiBoard {
 private:
     Button boot_button_;
+
+    void ToggleRepeater() {
+        auto& rep = TomRepeater::GetInstance();
+        if (rep.IsActive()) {
+            rep.Stop();
+            return;
+        }
+        g_snc_manual_lcd_hold.store(false);
+        TomIdleFace::GetInstance().Exit(true);
+        if (TomSpiBridge::GetInstance().IsLcdLiveMode()) {
+            TomSpiBridge::GetInstance().SetLcdLiveMode(false);
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
+        if (!rep.Start()) {
+            ESP_LOGW(TAG, "Repeater start failed");
+        }
+    }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
@@ -77,8 +117,15 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
+            // 手动 LCD（照片/纯色）显示中：短按退出 live，恢复眼睛
+            if (g_snc_manual_lcd_hold.exchange(false)) {
+                Snc73200ExitLcdLive();
+                return;
+            }
             app.ToggleChatState();
         });
+        // 长按 BOOT：切换离线复读机（小玩具功能；也可用 MCP self.snc73200.repeater / /api/cmd?cmd=REPEATER:START）
+        boot_button_.OnLongPress([this]() { ToggleRepeater(); });
     }
 
     static void DiagTask(void*) {
@@ -98,10 +145,23 @@ private:
         }
     }
 
+    void PollBoardTimers() {
+        // 20ms tick from TomSpiBridge::IdleTaskLoop：驱动 TomIdleFace 待机表盘 / 天气动画 /
+        // 信息屏 / 唱歌眼（原 TomOne 的 PollBoardTimers 同款入口）。
+        auto& app = Application::GetInstance();
+        // 离开 Idle（语音唤醒/对话）时清掉手动 LCD 保持，让屏幕回到正常眼睛
+        if (g_snc_manual_lcd_hold.load() && app.GetDeviceState() != kDeviceStateIdle) {
+            g_snc_manual_lcd_hold.store(false);
+            TomSpiBridge::GetInstance().SetLcdLiveMode(false);
+        }
+        TomIdleFace::GetInstance().Tick();
+    }
+
     void InitializeSonixAndCloud() {
         auto& bridge = TomSpiBridge::GetInstance();
-        // 本板无屏：跳过 V27 的 LCD/上传缓冲(约 1.6MB PSRAM)、开机音、idle 动画与低电自动关机
-        bridge.SetHeadlessMode(true);
+        auto& face = TomIdleFace::GetInstance();
+        // 保留 TomOne 的完整 LCD 扩展能力：0x5364 双屏直控（PushLcdSolid / PushLcdJpeg /
+        // PushLcdFrame565）、idle 眼睛动画与开机音均启用（headless 开关默认关闭）。
 
         // 73200 events (heartbeat piggyback / 0x6464 / update flag)
         bridge.SetSonixEventCallback([](int ch, const std::string& text) {
@@ -110,7 +170,90 @@ private:
         bridge.SetFactoryResetCallback([]() { OnSonixFactoryReset(); });
         bridge.SetUpdateAvailableCallback([]() { OnSonixUpdateAvailable(); });
 
-        // 本板无屏/常供电：不让 Bridge 的空闲任务自动关机
+        // ---- TomIdleFace（原 TomOne 显示层：双屏表盘/天气/QR/信息页/唱歌眼）----
+        face.Initialize([]() { return g_snc_manual_lcd_hold.load(); });
+        bridge.SetIdleTickCallback([this]() { PollBoardTimers(); });
+        bridge.SetActivityCallback([]() { TomIdleFace::GetInstance().Exit(false); });
+        bridge.SetNightCheckCallback([]() { return TomIdleFace::GetInstance().IsNightHoursNow(); });
+        bridge.SetLowBattBlockedCallback([]() { return TomIdleFace::GetInstance().IsInfoActive(); });
+        bridge.SetLowBattVisualCallback([](int pct) { TomIdleFace::GetInstance().ShowLowBatteryFlash(pct); });
+        bridge.SetIdleFaceCallback([](const std::string& sub) -> bool {
+            auto& f = TomIdleFace::GetInstance();
+            if (sub == "SHOW" || sub == "ON") {
+                return f.ShowNow();
+            }
+            if (sub == "HIDE" || sub == "OFF") {
+                TomSpiBridge::GetInstance().NoteActivity();
+                f.Exit(true);
+                return true;
+            }
+            if (sub == "WEATHER") {
+                if (f.IsInfoActive() || !f.ShowNow()) return false;
+                f.SetWeatherOverride("AUTO");
+                f.SetWeatherOverride("REFRESH");
+                return true;
+            }
+            if (sub.rfind("DELAY:", 0) == 0) {
+                int sec = std::clamp(std::atoi(sub.substr(6).c_str()), 0, 3600);
+                f.SetDelaySeconds(static_cast<uint16_t>(sec));
+                return true;
+            }
+            if (sub == "NIGHT:ON") {
+                f.SetNightModeEnabled(true);
+                return true;
+            }
+            if (sub == "NIGHT:OFF") {
+                f.SetNightModeEnabled(false);
+                return true;
+            }
+            return false;
+        });
+
+        // 复读机命令入口（ExecuteCommand("REPEATER:START|STOP") / MCP）
+        bridge.SetRepeaterCallback([](const std::string& sub) -> bool {
+            auto& rep = TomRepeater::GetInstance();
+            if (sub == "START" || sub == "ON") {
+                if (rep.IsActive()) return true;
+                g_snc_manual_lcd_hold.store(false);
+                TomIdleFace::GetInstance().Exit(true);
+                return rep.Start();
+            }
+            if (sub == "STOP" || sub == "OFF" || sub == "EXIT") {
+                rep.Stop();
+                return true;
+            }
+            if (sub == "AUTO_ON") { TomRepeater::SetOfflineAutoEnabled(true); return true; }
+            if (sub == "AUTO_OFF") { TomRepeater::SetOfflineAutoEnabled(false); return true; }
+            return false;
+        });
+
+        // SYS: 系统动作（IDLE_FACE 之外的显示/配网控制）
+        bridge.SetSysActionCallback([this](const std::string& sub) -> bool {
+            auto& f = TomIdleFace::GetInstance();
+            if (sub == "WIFI_CONFIG") {
+                EnterWifiConfigMode();
+                return true;
+            }
+            if (sub == "SHOW_TOKEN") {
+                std::string ip = WifiManager::GetInstance().GetIpAddress();
+                f.ShowToken(Snc73200HttpToken(), 60000, ip);
+                return true;
+            }
+            if (sub.rfind("SHOW_QR", 0) == 0) {
+                int slot = 0;
+                if (sub.size() == 9 && sub[7] == ':' && sub[8] >= '1' && sub[8] <= '3') {
+                    slot = sub[8] - '0';
+                }
+                return Snc73200ShowQrSlot(slot);
+            }
+            if (sub == "HIDE_INFO" || sub == "HIDE_TOKEN" || sub == "HIDE_QR") {
+                f.HideInfo();
+                return true;
+            }
+            return false;
+        });
+
+        // 常供电：不让 Bridge 的 IdleTaskLoop 自动关机
         bridge.SetAutoOffBusyCallback([]() { return true; });
         bridge.Initialize();
 
@@ -119,8 +262,11 @@ private:
         smart_cbs.on_update_profile = OnSmarttoyProfile;
         smart_cbs.on_wifi_credentials = OnSmarttoyWifi;
         smarttoy::Init(smart_cbs);
+        Snc73200HttpInit();
+        Snc73200RegisterMcpTools();
         xTaskCreate(DiagTask, "snc_diag", 4096, nullptr, 1, nullptr);
-        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy ready (headless, TOMX 0x5362/0x5363 audio)");
+        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy + TomIdleFace + HTTP(:8080) + MCP ready "
+                      "(LCD 0x5364 enabled, TOMX 0x5362/0x5363 audio, long-press BOOT = repeater)");
     }
 
 public:
@@ -134,8 +280,14 @@ public:
             [callback](NetworkEvent event, const std::string& data) {
                 if (event == NetworkEvent::Connected) {
                     smarttoy::OnNetworkConnected(data);
+                    TomIdleFace::GetInstance().ShowText("WIFI OK", data.c_str(), 2500);
                 } else if (event == NetworkEvent::Disconnected) {
                     smarttoy::OnNetworkDisconnected();
+                } else if (event == NetworkEvent::WifiConfigModeEnter) {
+                    auto& wm = WifiManager::GetInstance();
+                    TomIdleFace::GetInstance().ShowWifiConfig(wm.GetApSsid(), wm.GetApWebUrl());
+                } else if (event == NetworkEvent::WifiConfigModeExit) {
+                    TomIdleFace::GetInstance().HideInfo();
                 }
                 if (callback) {
                     callback(event, data);
@@ -146,6 +298,11 @@ public:
     AudioCodec* GetAudioCodec() override {
         static TomSpiAudioCodec audio_codec;
         return &audio_codec;
+    }
+
+    Display* GetDisplay() override {
+        static Snc73200Display display;
+        return &display;
     }
 
     bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
@@ -160,8 +317,7 @@ public:
         return true;
     }
 
-    /* Intentionally do NOT override GetDisplay()/GetBacklight(): this board
-     * has no LCD/OLED, so Board::GetDisplay() returns NoDisplay. */
+    /* GetBacklight() 不覆写：小智自身的背光/LVGL UI 不走 ESP32，屏幕由 73200 TOMX 0x5364 直控。 */
 };
 
 DECLARE_BOARD(Snc73200Board);

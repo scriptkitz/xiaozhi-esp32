@@ -20,8 +20,10 @@ public:
     }
 
     bool Initialize();
-    /** 无屏 headless 模式（须在 Initialize 前调用）：跳过 LCD/上传缓冲分配、V27 开机音/
-     *  idle 动画任务与低电自动关机，只保留心跳、0x5362/0x5363 音频、RawXfer 与事件。 */
+    /** 可选 headless 模式（须在 Initialize 前调用，**默认关闭 = 完整模式**）：
+     *  开启后跳过 LCD/上传缓冲分配、V27 开机音/idle 动画任务与低电自动关机，
+     *  只保留心跳、0x5362/0x5363 音频、RawXfer 与事件。snc73200 板卡不启用它，
+     *  以保留 0x5364 双屏直控（PushLcd*）等 TomOne 扩展功能。 */
     void SetHeadlessMode(bool en) { headless_.store(en); }
     bool IsHeadless() const { return headless_.load(); }
     void SetEarButtonCallback(std::function<void()> cb) { ear_btn_cb_ = std::move(cb); }

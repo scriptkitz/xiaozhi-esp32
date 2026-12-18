@@ -809,8 +809,8 @@ void TomSpiBridge::SpiTaskLoop() {
 
         // 1.5) [TOMX v3.1] Dual-LCD Live Frame Streamer (0x5364) — interleaved with audio!
         // [L1-2 #4] Skip live LCD pushes while an asset upload owns the upload lock.
-        int lmode = upload_busy_.load() ? 0 : lcd_mode_req_.exchange(0);
-        if (lmode == 1 || lmode == 2) {
+        int lmode = (headless || upload_busy_.load()) ? 0 : lcd_mode_req_.exchange(0);
+        if (!headless && (lmode == 1 || lmode == 2)) {
             uint8_t lcmd[8] = {0x01, (uint8_t)(lmode == 1 ? 1 : 0), 0, 0, 0, 0, 0, 0};
             SpiExchangeOnce(PKT_TOM_LCD, lcmd, 8);
             lcd_live_mode_.store(lmode == 1);
@@ -824,7 +824,7 @@ void TomSpiBridge::SpiTaskLoop() {
                 }
             }
         }
-        if (!upload_busy_.load() && lcd_solid_pending_.exchange(false)) {
+        if (!headless && !upload_busy_.load() && lcd_solid_pending_.exchange(false)) {
             uint32_t cols = lcd_solid_colors_.load();
             uint8_t lcmd[8] = {
                 0x03,
@@ -836,7 +836,7 @@ void TomSpiBridge::SpiTaskLoop() {
             lcd_live_mode_.store(true);
             lcd_frames_sent_.fetch_add(1);
         }
-        if (!upload_busy_.load() && lcd_jpg_pending_.load() && lcd_jpg_buf_ && spi_jpg_copy && lcd_mutex_) {
+        if (!headless && !upload_busy_.load() && lcd_jpg_pending_.load() && lcd_jpg_buf_ && spi_jpg_copy && lcd_mutex_) {
             uint32_t total = 0;
             uint8_t kind = 0;
             uint32_t frame_epoch = 0;
@@ -2750,6 +2750,11 @@ void TomSpiBridge::SetForceFullBrightness(bool en) {
 }
 
 void TomSpiBridge::SetLcdLiveMode(bool enable) {
+    if (headless_.load()) {
+        // 无屏板卡：不进入/退出 TomOne 的 0x5364 live 通道，原厂 SAVI 保持自管
+        lcd_mode_req_.store(0);
+        return;
+    }
     if (!enable) {
         // [J2] Bump epoch FIRST so any concurrent/in-flight watchface frame is rejected before COMMIT!
         lcd_frame_epoch_.fetch_add(1);
@@ -2767,12 +2772,14 @@ uint32_t TomSpiBridge::BeginLcdFrameEpoch() {
 }
 
 bool TomSpiBridge::PushLcdSolid(uint16_t left_rgb565, uint16_t right_rgb565) {
+    if (headless_.load()) return false;
     lcd_solid_colors_.store((static_cast<uint32_t>(right_rgb565) << 16) | left_rgb565);
     lcd_solid_pending_.store(true);
     return true;
 }
 
 bool TomSpiBridge::PushLcdJpeg(const uint8_t* jpg_data, size_t jpg_len) {
+    if (headless_.load()) return false;
     if (!jpg_data || jpg_len < 64 || jpg_len > LCD_JPG_MAX || !lcd_jpg_buf_ || !lcd_mutex_) {
         return false;
     }
@@ -2788,6 +2795,7 @@ bool TomSpiBridge::PushLcdJpeg(const uint8_t* jpg_data, size_t jpg_len) {
 }
 
 bool TomSpiBridge::PushLcdJpegEpoch(const uint8_t* jpg_data, size_t jpg_len, uint32_t epoch) {
+    if (headless_.load()) return false;
     if (!jpg_data || jpg_len < 64 || jpg_len > LCD_JPG_MAX || !lcd_jpg_buf_ || !lcd_mutex_) {
         return false;
     }
@@ -2807,6 +2815,7 @@ bool TomSpiBridge::PushLcdJpegEpoch(const uint8_t* jpg_data, size_t jpg_len, uin
 }
 
 bool TomSpiBridge::PushLcdFrame565(const uint16_t* fb256x128, uint32_t epoch) {
+    if (headless_.load()) return false;
     if (!fb256x128 || !lcd_jpg_buf_ || !lcd_mutex_) return false;
     if (xSemaphoreTake(lcd_mutex_, pdMS_TO_TICKS(40)) != pdTRUE) return false;
     if (epoch != lcd_frame_epoch_.load()) {

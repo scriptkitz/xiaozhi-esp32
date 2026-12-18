@@ -127,6 +127,8 @@ public:
      * This includes closing audio channel, resetting protocol and ota objects
      */
     void ResetProtocol();
+    // 关闭当前语音通道（若已打开）并回到 Idle；供板级功能（复读机/投屏/HTTP 控制）在非主循环线程调用。
+    void CloseAudioChannel();
 
 private:
     Application();

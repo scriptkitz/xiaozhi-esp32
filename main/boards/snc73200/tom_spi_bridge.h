@@ -20,6 +20,10 @@ public:
     }
 
     bool Initialize();
+    /** 无屏 headless 模式（须在 Initialize 前调用）：跳过 LCD/上传缓冲分配、V27 开机音/
+     *  idle 动画任务与低电自动关机，只保留心跳、0x5362/0x5363 音频、RawXfer 与事件。 */
+    void SetHeadlessMode(bool en) { headless_.store(en); }
+    bool IsHeadless() const { return headless_.load(); }
     void SetEarButtonCallback(std::function<void()> cb) { ear_btn_cb_ = std::move(cb); }
     void SetRepeaterCallback(std::function<bool(const std::string&)> cb) { repeater_cb_ = std::move(cb); }
     void SetIdleFaceCallback(std::function<bool(const std::string&)> cb) { idle_face_cb_ = std::move(cb); }
@@ -261,16 +265,24 @@ private:
     QueueHandle_t raw_queue_ = nullptr;
     TaskHandle_t spi_task_ = nullptr;
 
+    // RawXfer 固定槽（Init 时一次性分配，超时也不释放内存、无 UAF/泄漏）
+    // state: 0=FREE, 1=QUEUED/IN_FLIGHT, 2=DONE(等调用者取走), 3=ABANDONED(调用者已超时)
+    static constexpr int kRawSlots = 2;
+    static constexpr uint16_t RAW_PAYLOAD_MAX = 6912;
+    static constexpr uint16_t RAW_REPLY_MAX = 0x7F8;
     struct RawReq {
+        std::atomic<uint8_t> state{0};
         uint16_t type = 0;
         uint16_t payload_len = 0;
         uint16_t reply_len = 0;
         uint16_t out_len = 0;
         bool     ok = false;
         uint8_t* payload = nullptr;
-        uint8_t* reply_copy = nullptr;
+        uint8_t* reply = nullptr;
         SemaphoreHandle_t done = nullptr;
     };
+    RawReq raw_slots_[kRawSlots];
+    std::atomic<bool> headless_{false};
     std::function<void(int, const std::string&)> event_cb_;
     std::function<void()> factory_reset_cb_;
     std::function<void()> update_avail_cb_;

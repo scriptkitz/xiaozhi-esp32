@@ -6,6 +6,7 @@
 // 0x5340-0x5342 固件推送。所有事务走 TomSpiBridge::RawXfer（由 SPI 任务串行执行）。
 
 #include "sonix_link.h"
+#include "settings.h"
 #include "tom_spi_bridge.h"
 
 #include <esp_heap_caps.h>
@@ -277,6 +278,12 @@ esp_err_t sonix_push_firmware(const char *name, const uint8_t *sfw, size_t len)
 {
     if (!name || !sfw || len == 0) {
         return ESP_ERR_INVALID_ARG;
+    }
+    // 默认禁止：原厂 .sfw 会覆盖 73200 侧 TOMX v3.1 扩展（0x5362/0x5363 将失效）。
+    if (!Settings("smarttoy", false).GetBool("allow_sonix_fw_update", false)) {
+        ESP_LOGW(TAG, "refusing 73200 firmware '%s': would overwrite TOMX v3.1 extension "
+                      "(set NVS smarttoy/allow_sonix_fw_update=1 to allow)", name);
+        return ESP_ERR_NOT_SUPPORTED;
     }
     if (len >= 0x01000000u) {
         return ESP_ERR_INVALID_SIZE;

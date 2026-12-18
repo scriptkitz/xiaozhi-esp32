@@ -404,7 +404,17 @@ uint32_t Sum8(const uint8_t* data, size_t len) {
     return sum;
 }
 
+bool AllowSonixFirmwareUpdate() {
+    Settings cfg("smarttoy", false);
+    return cfg.GetBool("allow_sonix_fw_update", false);
+}
+
 bool PushFirmwareWireStream(const std::string& name, const uint8_t* data, size_t len) {
+    if (!AllowSonixFirmwareUpdate()) {
+        ESP_LOGW(TAG, "refusing 73200 firmware '%s': would overwrite TOMX v3.1 extension "
+                      "(set NVS smarttoy/allow_sonix_fw_update=1 to allow)", name.c_str());
+        return false;
+    }
     uint8_t rep[SONIX_CMD_MAX];
     uint16_t rlen = 0;
     esp_err_t err = sonix_xfer(SONIX_CMD_FW_BEGIN, name.c_str(), static_cast<uint16_t>(name.size()),
@@ -535,6 +545,11 @@ bool ReceiveContentEntry(HttpReader& r, const std::string& name) {
 }
 
 bool ReceiveFirmwareEntry(HttpReader& r, const std::string& name) {
+    if (!AllowSonixFirmwareUpdate()) {
+        ESP_LOGW(TAG, "refusing 73200 firmware '%s': would overwrite TOMX v3.1 extension "
+                      "(set NVS smarttoy/allow_sonix_fw_update=1 to allow)", name.c_str());
+        return false;
+    }
     std::vector<uint8_t> data;
     bool ok = true;
     while (true) {
@@ -1279,6 +1294,11 @@ bool CheckOsImages(bool allow_upgrade) {
 
 bool PushSonixFirmware(const std::string& name, const uint8_t* data, size_t len) {
     if (name.size() < 4 || !EndsWith(name, ".sfw") || !data || len == 0) {
+        return false;
+    }
+    if (!AllowSonixFirmwareUpdate()) {
+        ESP_LOGW(TAG, "refusing 73200 firmware '%s': would overwrite TOMX v3.1 extension "
+                      "(set NVS smarttoy/allow_sonix_fw_update=1 to allow)", name.c_str());
         return false;
     }
     if (len >= 8 && memcmp(data, "SN_FWIN", 7) == 0) {

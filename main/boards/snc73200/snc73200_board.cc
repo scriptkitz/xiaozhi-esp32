@@ -13,6 +13,7 @@
 #include "tom_spi_audio_codec.h"
 #include "tom_spi_bridge.h"
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <nvs_flash.h>
@@ -80,8 +81,27 @@ private:
         });
     }
 
+    static void DiagTask(void*) {
+        auto& bridge = TomSpiBridge::GetInstance();
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(15000));
+            ESP_LOGI(TAG,
+                     "diag heap=%u int=%u psram=%u | link=%d tomx=%d ticks=%u tts_ur=%u "
+                     "mic_miss=%u spk_q=%u mic_av=%u batt=%d%%",
+                     (unsigned)esp_get_free_heap_size(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     bridge.IsSonixLinkOk() ? 1 : 0, bridge.IsExtReady() ? 1 : 0,
+                     (unsigned)bridge.GetSonixTicks(), (unsigned)bridge.GetTtsUnderruns(),
+                     (unsigned)bridge.GetMicPktMiss(), (unsigned)bridge.GetSpeakerQueued(),
+                     (unsigned)bridge.GetMicAvailable(), bridge.GetCalibratedBatteryPct());
+        }
+    }
+
     void InitializeSonixAndCloud() {
         auto& bridge = TomSpiBridge::GetInstance();
+        // 本板无屏：跳过 V27 的 LCD/上传缓冲(约 1.6MB PSRAM)、开机音、idle 动画与低电自动关机
+        bridge.SetHeadlessMode(true);
 
         // 73200 events (heartbeat piggyback / 0x6464 / update flag)
         bridge.SetSonixEventCallback([](int ch, const std::string& text) {
@@ -99,7 +119,8 @@ private:
         smart_cbs.on_update_profile = OnSmarttoyProfile;
         smart_cbs.on_wifi_credentials = OnSmarttoyWifi;
         smarttoy::Init(smart_cbs);
-        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy ready (no display, TOMX 0x5362/0x5363 audio)");
+        xTaskCreate(DiagTask, "snc_diag", 4096, nullptr, 1, nullptr);
+        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy ready (headless, TOMX 0x5362/0x5363 audio)");
     }
 
 public:
@@ -125,6 +146,18 @@ public:
     AudioCodec* GetAudioCodec() override {
         static TomSpiAudioCodec audio_codec;
         return &audio_codec;
+    }
+
+    bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        auto& bridge = TomSpiBridge::GetInstance();
+        int pct = bridge.GetCalibratedBatteryPct();
+        if (pct < 0) {
+            return false;
+        }
+        level = pct;
+        charging = bridge.GetCharging() > 0;
+        discharging = !charging;
+        return true;
     }
 
     /* Intentionally do NOT override GetDisplay()/GetBacklight(): this board

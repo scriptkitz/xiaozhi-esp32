@@ -119,25 +119,34 @@ static void IRAM_ATTR on_spi_post_trans(spi_slave_transaction_t* trans) {
 bool TomSpiBridge::Initialize() {
     if (initialized_) return true;
 
+    const bool headless = headless_.load();
     tx_buf_ = static_cast<uint8_t*>(heap_caps_malloc(DMA_BUF_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     rx_buf_ = static_cast<uint8_t*>(heap_caps_malloc(DMA_BUF_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     spk_ring_ = static_cast<int16_t*>(heap_caps_malloc(SPK_RING_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     mic_ring_ = static_cast<int16_t*>(heap_caps_malloc(MIC_RING_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    lcd_jpg_buf_ = static_cast<uint8_t*>(heap_caps_malloc(LCD_JPG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    // [L1-2 #3] Independent 1.5MB PSRAM upload buffer; if allocation fails, never degrade — disable upload cleanly.
-    upload_buf_ = static_cast<uint8_t*>(heap_caps_malloc(UPLOAD_BUF_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    upload_buf_cap_ = upload_buf_ ? UPLOAD_BUF_MAX : 0;
-    if (!upload_buf_) {
-        ESP_LOGW(TAG, "PSRAM upload buffer (%uB) unavailable; /api/upload disabled", (unsigned)UPLOAD_BUF_MAX);
+    if (!headless) {
+        lcd_jpg_buf_ = static_cast<uint8_t*>(heap_caps_malloc(LCD_JPG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        // [L1-2 #3] Independent 1.5MB PSRAM upload buffer; if allocation fails, never degrade — disable upload cleanly.
+        upload_buf_ = static_cast<uint8_t*>(heap_caps_malloc(UPLOAD_BUF_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        upload_buf_cap_ = upload_buf_ ? UPLOAD_BUF_MAX : 0;
+        if (!upload_buf_) {
+            ESP_LOGW(TAG, "PSRAM upload buffer (%uB) unavailable; /api/upload disabled", (unsigned)UPLOAD_BUF_MAX);
+        }
+        upload_done_sem_ = xSemaphoreCreateBinary();
+    } else {
+        // headless: 不分配 LCD/上传（省 ~1.6MB PSRAM）
+        lcd_jpg_buf_ = nullptr;
+        upload_buf_ = nullptr;
+        upload_buf_cap_ = 0;
+        upload_done_sem_ = nullptr;
     }
-    upload_done_sem_ = xSemaphoreCreateBinary();
     if (!spk_ring_) spk_ring_ = static_cast<int16_t*>(calloc(SPK_RING_SAMPLES, sizeof(int16_t)));
     if (!mic_ring_) mic_ring_ = static_cast<int16_t*>(calloc(MIC_RING_SAMPLES, sizeof(int16_t)));
     if (!tx_buf_ || !rx_buf_ || !spk_ring_ || !mic_ring_) {
         ESP_LOGE(TAG, "Failed to allocate SPI DMA / PSRAM audio ring buffers!");
         return false;
     }
-    lcd_mutex_ = xSemaphoreCreateMutex();
+    lcd_mutex_ = headless ? nullptr : xSemaphoreCreateMutex();
     state_mutex_ = xSemaphoreCreateRecursiveMutex();
 
     gpio_config_t io_conf = {};
@@ -176,6 +185,20 @@ bool TomSpiBridge::Initialize() {
 
     cmd_queue_ = xQueueCreate(16, sizeof(CmdItem));
     raw_queue_ = xQueueCreate(8, sizeof(RawReq*));
+    for (int i = 0; i < kRawSlots; ++i) {
+        RawReq& slot = raw_slots_[i];
+        slot.state.store(0);
+        slot.payload = static_cast<uint8_t*>(
+            heap_caps_malloc(RAW_PAYLOAD_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!slot.payload) slot.payload = static_cast<uint8_t*>(malloc(RAW_PAYLOAD_MAX));
+        slot.reply = static_cast<uint8_t*>(
+            heap_caps_malloc(RAW_REPLY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!slot.reply) slot.reply = static_cast<uint8_t*>(malloc(RAW_REPLY_MAX));
+        slot.done = xSemaphoreCreateBinary();
+        if (!slot.payload || !slot.reply || !slot.done) {
+            ESP_LOGW(TAG, "raw slot %d allocation failed", i);
+        }
+    }
     int64_t boot_us = esp_timer_get_time();
     last_activity_us_.store(boot_us);
     last_power_act_us_.store(boot_us);
@@ -202,10 +225,13 @@ bool TomSpiBridge::Initialize() {
     initialized_ = true;
 
     // Pin high-priority SPI audio/control bridge to Core 1 so Wi-Fi/WakeNet on Core 0 never stall DMA!
-    // [J3] Run tom_eye_fx at prio 1 (below wn_core0 prio 2!) so watchface rendering never starves 2nd WakeNet!
     xTaskCreatePinnedToCore(SpiTaskEntry, "tom_spi", 3584, this, 9, &spi_task_, 1);
-    xTaskCreatePinnedToCore(IdleTaskEntry, "tom_eye_fx", 4096, this, 1, &idle_task_, 0);
-    ESP_LOGI(TAG, "TomSpiBridge initialized on SPI3_HOST (PSRAM audio rings ready)");
+    if (!headless) {
+        // [J3] Run tom_eye_fx at prio 1 (below wn_core0 prio 2!) so watchface rendering never starves 2nd WakeNet!
+        xTaskCreatePinnedToCore(IdleTaskEntry, "tom_eye_fx", 4096, this, 1, &idle_task_, 0);
+    }
+    ESP_LOGI(TAG, "TomSpiBridge initialized on SPI3_HOST (%s, PSRAM audio rings ready)",
+             headless ? "headless" : "full");
     return true;
 }
 
@@ -649,26 +675,29 @@ void TomSpiBridge::SpiTaskLoop() {
     SpiExchangeOnce(PKT_TOM_EXT, ext_ping, sizeof(ext_ping));
     CompletePendingTransfers();
 
-    // [G1-4] Boot self-heal: unconditionally exit Sonix live LCD mode in case ESP32 rebooted
-    // while idle watchface or live video cast was active (prevents frozen last frame!).
-    {
-        const uint8_t lcd_exit[8] = {0x01, 0, 0, 0, 0, 0, 0, 0};
-        SpiExchangeOnce(PKT_TOM_LCD, lcd_exit, sizeof(lcd_exit));
-        CompletePendingTransfers();
-    }
+    const bool headless = headless_.load();
+    if (!headless) {
+        // [G1-4] Boot self-heal: unconditionally exit Sonix live LCD mode in case ESP32 rebooted
+        // while idle watchface or live video cast was active (prevents frozen last frame!).
+        {
+            const uint8_t lcd_exit[8] = {0x01, 0, 0, 0, 0, 0, 0, 0};
+            SpiExchangeOnce(PKT_TOM_LCD, lcd_exit, sizeof(lcd_exit));
+            CompletePendingTransfers();
+        }
 
-    // Ensure physical ear button interrupts are unlocked immediately
-    SendSonixText("canInterruptActivity(1)");
-    if (!boot_chime_done_.exchange(true)) {
-        SendSonixText("animate(BOOT_FX,1,0.0)");
-        SendSonixText("playEffect(sfx_bootfx)");
+        // Ensure physical ear button interrupts are unlocked immediately
+        SendSonixText("canInterruptActivity(1)");
+        if (!boot_chime_done_.exchange(true)) {
+            SendSonixText("animate(BOOT_FX,1,0.0)");
+            SendSonixText("playEffect(sfx_bootfx)");
+        }
     }
 
     static uint8_t* spk_pkt = static_cast<uint8_t*>(
         heap_caps_malloc(7000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    static uint8_t* lcd_pkt = static_cast<uint8_t*>(
+    static uint8_t* lcd_pkt = headless ? nullptr : static_cast<uint8_t*>(
         heap_caps_malloc(7000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    static uint8_t* spi_jpg_copy = static_cast<uint8_t*>(
+    static uint8_t* spi_jpg_copy = headless ? nullptr : static_cast<uint8_t*>(
         heap_caps_malloc(LCD_JPG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     CmdItem item;
     int64_t last_hb_us = esp_timer_get_time();
@@ -707,12 +736,17 @@ void TomSpiBridge::SpiTaskLoop() {
                 const uint16_t pad = (uint16_t)((4u - (rq->payload_len & 3u)) & 3u);
                 rq->ok = SpiExchangeOnce(rq->type, rq->payload, rq->payload_len, rq->reply_len);
                 rq->out_len = 0;
-                if (rq->ok && rq->reply_copy && rq->reply_len > pad) {
+                if (rq->ok && rq->reply && rq->reply_len > pad) {
                     const uint16_t avail = (uint16_t)(rq->reply_len - pad);
-                    memcpy(rq->reply_copy, rx_buf_ + 8 + rq->payload_len + pad, avail);
+                    memcpy(rq->reply, rx_buf_ + 8 + rq->payload_len + pad, avail);
                     rq->out_len = avail;
                 }
-                xSemaphoreGive(rq->done);
+                uint8_t prev = rq->state.exchange(2);  // DONE
+                if (prev == 3) {
+                    rq->state.store(0);  // 调用者已超时放弃，直接回收槽位
+                } else {
+                    xSemaphoreGive(rq->done);
+                }
                 continue;
             }
         }
@@ -3672,43 +3706,54 @@ bool TomSpiBridge::RawXfer(uint16_t type, const void* payload, uint16_t payload_
 {
     if (out_len) *out_len = 0;
     if (!initialized_ || !raw_queue_) return false;
-    if (payload_len > 6912 || reply_len > REPLY_LEN_BULK) return false;
+    if (payload_len > RAW_PAYLOAD_MAX || reply_len > RAW_REPLY_MAX) return false;
     if ((size_t)8 + payload_len + reply_len + 8 > DMA_BUF_SIZE) return false;
 
-    RawReq* rq = static_cast<RawReq*>(calloc(1, sizeof(RawReq)));
-    if (!rq) return false;
+    // 取一个空闲槽（固定缓冲，无堆分配；超时槽由 SPI 任务完成后回收）
+    RawReq* rq = nullptr;
+    for (int i = 0; i < kRawSlots; ++i) {
+        uint8_t expected = 0;
+        if (raw_slots_[i].state.compare_exchange_strong(expected, 1)) {
+            rq = &raw_slots_[i];
+            break;
+        }
+    }
+    if (!rq) {
+        ESP_LOGW(TAG, "RawXfer type=0x%04X: all raw slots busy", type);
+        return false;
+    }
+    if (!rq->payload || !rq->reply || !rq->done) {
+        rq->state.store(0);
+        return false;
+    }
     rq->type = type;
     rq->payload_len = payload_len;
     rq->reply_len = reply_len;
-    rq->done = xSemaphoreCreateBinary();
-    if (!rq->done) { free(rq); return false; }
+    rq->out_len = 0;
+    rq->ok = false;
     if (payload_len && payload) {
-        rq->payload = static_cast<uint8_t*>(malloc(payload_len));
-        if (!rq->payload) {
-            vSemaphoreDelete(rq->done);
-            free(rq);
-            return false;
-        }
         memcpy(rq->payload, payload, payload_len);
     }
-    if (reply_len) {
-        rq->reply_copy = static_cast<uint8_t*>(malloc(reply_len));
-        if (!rq->reply_copy) {
-            free(rq->payload);
-            vSemaphoreDelete(rq->done);
-            free(rq);
-            return false;
-        }
-    }
+    xSemaphoreTake(rq->done, 0);  // 清掉可能残留的信号量
     if (xQueueSend(raw_queue_, &rq, pdMS_TO_TICKS(200)) != pdTRUE) {
-        free(rq->reply_copy);
-        free(rq->payload);
-        vSemaphoreDelete(rq->done);
-        free(rq);
+        rq->state.store(0);
         return false;
     }
     if (xSemaphoreTake(rq->done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
-        // 超时：不释放 rq（SPI 任务之后仍会写 reply_copy / 释放信号量），避免 UAF；仅泄漏少量内存。
+        // 超时：尝试把槽位交给 SPI 任务回收（它完成后看到 ABANDONED 会重置为 FREE）。
+        uint8_t expected = 1;
+        if (rq->state.compare_exchange_strong(expected, 3)) {
+            ESP_LOGW(TAG, "RawXfer type=0x%04X timeout (%ums); slot recycled by SPI task",
+                     type, (unsigned)timeout_ms);
+            return false;
+        }
+        // 与完成路径竞争：SPI 任务已把槽位置 DONE，稍等其 Give 后复位
+        if (xSemaphoreTake(rq->done, pdMS_TO_TICKS(50)) == pdTRUE) {
+            rq->state.store(0);
+        } else {
+            uint8_t expected_done = 2;
+            rq->state.compare_exchange_strong(expected_done, 0);
+        }
         ESP_LOGW(TAG, "RawXfer type=0x%04X timeout (%ums)", type, (unsigned)timeout_ms);
         return false;
     }
@@ -3716,12 +3761,9 @@ bool TomSpiBridge::RawXfer(uint16_t type, const void* payload, uint16_t payload_
     if (ok && reply && reply_len) {
         const uint16_t pad = (uint16_t)((4u - (payload_len & 3u)) & 3u);
         const uint16_t avail = (uint16_t)((reply_len > pad) ? (reply_len - pad) : 0);
-        memcpy(reply, rq->reply_copy, avail);
+        memcpy(reply, rq->reply, avail);
         if (out_len) *out_len = avail;
     }
-    free(rq->reply_copy);
-    free(rq->payload);
-    vSemaphoreDelete(rq->done);
-    free(rq);
+    rq->state.store(0);
     return ok;
 }

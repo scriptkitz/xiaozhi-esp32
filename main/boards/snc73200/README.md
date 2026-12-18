@@ -55,7 +55,7 @@
 - 本板为完整模式（`SetHeadlessMode` 默认关闭）：分配 LCD/上传缓冲（约 1.6 MB PSRAM）；IdleTaskLoop 启用（待机眼睛动画、表盘 tick、`say(_ka)` 20 分钟保活），但通过 `SetAutoOffBusyCallback([]{return true;})` 禁止自动关机。
 - 迁入的 `tom_idle_face.{h,cc}`、`tom_weather_sprites.h`、`tom_sing_jpegs.h` 来自 TomOne-V27（MIT）；`qrcodegen.{c,h}` 为 Nayuki QR Code generator（MIT）拷贝到板卡目录顶层以被 `BOARD_SOURCES` glob 收录。
 - 与 TomOne 原版的差异：`TomIdleFace` 原本调用 `TomSync`（1920 行本地伴侣/投屏/MCP 框架）的唱歌眼状态与输出电平，这里改为内置最小状态机（`FeedUserText/FeedAssistantText/ArmSingStage/FeedOutputPcmLevel`），由 `Snc73200Display::SetChatMessage` 与 `TomSpiAudioCodec::Write` 驱动；`HasServerTime()` 改为按系统时间年份判断（上游 `ota.cc` 已把服务器时间+时区偏移写入系统时钟）。
-- 编译体积：`xiaozhi.bin` 2,266,000 B（0x229390），app 分区 0x2f0000 余 26%。
+- 编译体积：`xiaozhi.bin` 2,266,032 B（0x2293B0），app 分区 0x2F0000 余 26%。
 - 上游框架小改：`main/application.{h,cc}` 新增 `Application::CloseAudioChannel()`（移植自 TomOne fork），供复读机/HTTP 投屏在非主循环线程关闭当前语音通道并回 Idle；`main/CMakeLists.txt` 的 PRIV_REQUIRES 增加 `esp_http_server`。
 - 未移植：TomSync（原生 UART/UDP 伴侣协议）、Android 伴侣 App、TCP 视频投屏（8081）、`/api/mic_wav`、`/api/toggle`、`/api/factory_reset`；我们的环境不需要。
 - 如需极简无屏模式，可在 `Initialize()` 前调用 `TomSpiBridge::SetHeadlessMode(true)`（会跳过 LCD/上传缓冲与 idle 动画，0x5364 直控被禁用）。

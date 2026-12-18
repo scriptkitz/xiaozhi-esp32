@@ -182,7 +182,7 @@ choice BOARD_TYPE
         bool "Bread Compact Wi-Fi + LCD + Camera (面包板)"
         depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_SNC73200
-        bool "SNC73200 SPI Audio Bridge (无屏, Sonix 73200)"
+        bool "SNC73200 SPI Audio Bridge (Sonix 73200 TOMX v3.1, dual-LCD direct control)"
         depends on IDF_TARGET_ESP32
     config BOARD_TYPE_CHD_ESP32S3_BOX
         bool "CHD ESP32-S3-BOX (虫洞)"

@@ -30,6 +30,7 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -172,6 +173,7 @@ public:
 class Snc73200Board : public WifiBoard {
 private:
     Button boot_button_;
+    std::atomic<int64_t> pending_wifi_cfg_us_{0};  // 语音/MCP 触发配网的延后时刻（让确认 TTS 说完）
 
     void ToggleRepeater() {
         auto& rep = TomRepeater::GetInstance();
@@ -238,6 +240,16 @@ private:
         if (g_snc_manual_lcd_hold.load() && app.GetDeviceState() != kDeviceStateIdle) {
             g_snc_manual_lcd_hold.store(false);
             TomSpiBridge::GetInstance().SetLcdLiveMode(false);
+        }
+        // 语音/MCP 触发的配网延迟 3 秒进入（照 TomOne pending_voice_wifi_cfg_us_），让云端确认语说完；
+        // 通过 Application::Schedule 投递到主循环执行，避免在 tom_eye_fx 任务里做配网状态切换。
+        const int64_t pending = pending_wifi_cfg_us_.load();
+        if (pending > 0 && esp_timer_get_time() >= pending) {
+            int64_t expected = pending;
+            if (pending_wifi_cfg_us_.compare_exchange_strong(expected, 0)) {
+                ESP_LOGI(TAG, "Delayed Wi-Fi config entry (voice/MCP request)");
+                app.Schedule([this]() { EnterWifiConfigMode(); });
+            }
         }
         TomIdleFace::GetInstance().Tick();
     }
@@ -316,7 +328,8 @@ private:
         bridge.SetSysActionCallback([this](const std::string& sub) -> bool {
             auto& f = TomIdleFace::GetInstance();
             if (sub == "WIFI_CONFIG") {
-                EnterWifiConfigMode();
+                // 延迟 3 秒进入配网：给云端确认 TTS 留出播放时间（照 TomOne pending_voice_wifi_cfg_us_）
+                pending_wifi_cfg_us_.store(esp_timer_get_time() + 3000000LL);
                 return true;
             }
             if (sub == "SHOW_TOKEN") {
@@ -364,17 +377,25 @@ private:
         smart_cbs.on_update_profile = OnSmarttoyProfile;
         smart_cbs.on_wifi_credentials = OnSmarttoyWifi;
         smarttoy::Init(smart_cbs);
-        Snc73200HttpInit();
         Snc73200RegisterMcpTools();
         xTaskCreate(DiagTask, "snc_diag", 4096, nullptr, 1, nullptr);
-        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy + TomIdleFace + HTTP(:8080) + MCP ready "
-                      "(LCD 0x5364 enabled, TOMX 0x5362/0x5363 audio, long-press BOOT = repeater)");
+        ESP_LOGI(TAG, "SNC73200 SPI bridge + smarttoy + TomIdleFace + MCP ready "
+                      "(LCD 0x5364 enabled, TOMX 0x5362/0x5363 audio, long-press BOOT = repeater; "
+                      "HTTP :8080 starts with network)");
     }
 
 public:
     Snc73200Board() : WifiBoard(), boot_button_(BOOT_BUTTON_GPIO) {
         InitializeButtons();
         InitializeSonixAndCloud();
+    }
+
+    void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        // 注意：esp_netif_init()/esp_event_loop_create_default() 在 WifiBoard::StartNetwork() 内的
+        // WifiManager::Initialize() 才执行；httpd_start 会建 lwIP socket，必须放到这之后
+        // （之前放在板卡构造函数里会早于 netif 初始化，导致 :8080 起不来/异常）。
+        Snc73200HttpInit();
     }
 
     void SetNetworkEventCallback(NetworkEventCallback callback) override {

@@ -233,5 +233,69 @@ void Snc73200RegisterMcpTools() {
             return std::string("brightness set to ") + std::to_string(b);
         });
 
-    ESP_LOGI(TAG, "Registered 11 board MCP tools (self.snc73200.*)");
+    mcp.AddTool(
+        "self.snc73200.set_volume",
+        "Set the 73200 SNAUD01 hardware DAC speaker volume (0..100, 0 = mute).",
+        PropertyList({Property("volume", kPropertyTypeInteger, 0, 100)}),
+        [](const PropertyList& p) -> ReturnValue {
+            const int v = std::clamp(p["volume"].value<int>(), 0, 100);
+            TomSpiBridge::GetInstance().SetHardwareVolume(v);
+            return "volume set to " + std::to_string(v);
+        });
+
+    mcp.AddTool(
+        "self.snc73200.run_command",
+        "Send a raw TomSpiBridge command to the 73200 body. Examples: SKIN:SEXY, MODE:2, LIP:ON, LIP:OFF, "
+        "VOL:50, BRI:80, E:1 (ears high/mid/low), VOL:0, POWER:OFF, SYS:SHOW_TOKEN, SYS:SHOW_QR:1..3, "
+        "SYS:HIDE_INFO, SYS:WIFI_CONFIG, IDLE_FACE:SHOW|HIDE|WEATHER, REPEATER:START|STOP.",
+        PropertyList({Property("command", kPropertyTypeString).SetMaxLength(96)}),
+        [](const PropertyList& p) -> ReturnValue {
+            const std::string cmd = p["command"].value<std::string>();
+            const bool ok = TomSpiBridge::GetInstance().ExecuteCommand(cmd);
+            return ok ? (std::string("OK: ") + cmd) : (std::string("rejected: ") + cmd);
+        });
+
+    mcp.AddTool(
+        "self.snc73200.system_control",
+        "Control board system functions. action = show_token | show_qr | hide_info | wifi_config | "
+        "lip_sync_on | lip_sync_off. For show_qr, optional slot = 1 (WeChat), 2 (payment), 3 (homepage), "
+        "0 (first saved slot).",
+        PropertyList({Property("action", kPropertyTypeString).SetMaxLength(24),
+                      Property("slot", kPropertyTypeInteger, 0, 0, 3)}),
+        [](const PropertyList& p) -> ReturnValue {
+            const std::string act = ToUpper(p["action"].value<std::string>());
+            auto& bridge = TomSpiBridge::GetInstance();
+            if (act == "SHOW_TOKEN" || act == "TOKEN" || act == "PAIR_CODE" || act == "PAIRING_CODE") {
+                return bridge.ExecuteCommand("SYS:SHOW_TOKEN")
+                           ? std::string("pairing QR / LAN token shown on eyes (60s)")
+                           : std::string("failed (token unavailable)");
+            }
+            if (act == "SHOW_QR" || act == "QR") {
+                const int slot = p["slot"].value<int>();
+                const std::string cmd = (slot >= 1 && slot <= 3) ? ("SYS:SHOW_QR:" + std::to_string(slot))
+                                                                 : std::string("SYS:SHOW_QR");
+                return bridge.ExecuteCommand(cmd)
+                           ? (std::string("showing saved QR slot ") + std::to_string(slot))
+                           : std::string("no saved QR in that slot (set one via POST /api/qr)");
+            }
+            if (act == "HIDE_INFO" || act == "HIDE_TOKEN" || act == "HIDE_QR" || act == "CLOSE") {
+                return bridge.ExecuteCommand("SYS:HIDE_INFO") ? std::string("info screen hidden")
+                                                              : std::string("failed");
+            }
+            if (act == "WIFI_CONFIG" || act == "WIFI" || act == "RECONFIG_WIFI") {
+                return bridge.ExecuteCommand("SYS:WIFI_CONFIG") ? std::string("entering Wi-Fi config mode")
+                                                                : std::string("failed");
+            }
+            if (act == "LIP_SYNC_ON" || act == "LIP_ON") {
+                bridge.SetLipSyncEnabled(true);
+                return std::string("lip sync on");
+            }
+            if (act == "LIP_SYNC_OFF" || act == "LIP_OFF") {
+                bridge.SetLipSyncEnabled(false);
+                return std::string("lip sync off");
+            }
+            return std::string("unknown action (use show_token/show_qr/hide_info/wifi_config/lip_sync_on/lip_sync_off)");
+        });
+
+    ESP_LOGI(TAG, "Registered 14 board MCP tools (self.snc73200.*)");
 }

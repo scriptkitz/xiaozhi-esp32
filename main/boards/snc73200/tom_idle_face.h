@@ -156,6 +156,7 @@ private:
     std::atomic<bool>     active_{false};
     std::atomic<bool>     sing_active_{false};
     std::atomic<bool>     sing_stage_armed_{false};
+    std::atomic<bool>     sing_turn_blocked_{false};  // 用户本轮明确“别唱/停止…”→ 助手音乐 cue 不得再 arm
     std::atomic<int64_t>  sing_expire_us_{0};
     std::atomic<int>      out_level_avg_{0};
     int                   prev_app_state_ = -1;

@@ -1,7 +1,9 @@
-// SNC73200 no-display board:
+// SNC73200 board (ESP32-WROVER-E + Sonix 73200 / TOMX v3.1):
 //   - Xiaozhi voice assistant (xiaozi cloud) + WakeNet
 //   - 73200 audio via TOMX v3.1 (0x5362 SPK / 0x5363 MIC) using TomSpiBridge/TomSpiAudioCodec
 //   - Original 73200 interactions (0x4530/0x5330/0x5340/0x4540 ...) via TomSpiBridge::RawXfer
+//   - Full TomOne display layer (TomIdleFace + 0x5364 dual-LCD direct control), no LVGL UI
+//   - Offline repeater (long-press BOOT), LAN HTTP API (:8080), 14 MCP tools
 //   - smarttoy cloud module (login / content sync / Socket.IO / optional ESP32 OTA)
 
 #include "wifi_board.h"
@@ -28,8 +30,11 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 
 #define TAG "Snc73200Board"
 
@@ -73,6 +78,80 @@ void OnSmarttoyWifi(const std::string& ssid, const std::string& password) {
     wifi.StartStation();
 }
 
+// 本地语音二维码/口令快捷指令（移植自 TomOne TomSync::OnUserText 的 QR intent 过滤逻辑）：
+// 用户说“显示配对码 / 显示微信二维码 / 收款码 / 关闭二维码”等时不等云端 LLM，直接驱动眼睛；
+// 疑问句、否定句、未明确说“显示/给我看”的提及一律忽略，避免误触发。
+bool ContainsAny(const std::string& s, std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        if (s.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void HandleVoiceQrIntent(const char* raw) {
+    if (!raw || !raw[0]) return;
+    std::string words;
+    words.reserve(std::strlen(raw));
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        if (std::isspace(*p)) continue;
+        words.push_back(static_cast<char>(std::tolower(*p)));  // 仅 ASCII 小写；UTF-8 中文原样保留
+    }
+    const bool question = ContainsAny(words, {"?", "？", "什么", "怎么", "如何", "为什么", "吗", "哪", "能否",
+                                              "是否", "介绍", "解释", "教程", "教我", "举例", "关于", "刚才", "刚刚"});
+    const bool negative = ContainsAny(words, {"不", "别", "禁止", "无需", "拒绝", "取消", "不用", "没有", "勿"});
+    for (const char* end : {"。", "！", "!", "."}) {
+        const size_t elen = std::strlen(end);
+        if (words.size() >= elen && words.compare(words.size() - elen, elen, end) == 0) {
+            words.resize(words.size() - elen);
+        }
+    }
+    bool bare = false;
+    auto mentions = [&](std::initializer_list<const char*> keys) {
+        bool found = false;
+        for (const char* k : keys) {
+            if (words == k) bare = true;
+            if (words.find(k) != std::string::npos) found = true;
+        }
+        return found;
+    };
+    const bool pair = mentions({"配对码", "配队码", "配对密码", "配对二维码", "手机配对二维码", "扫码配对",
+                                "手机配对", "app配对", "局域网口令", "连接密码", "口令", "token"});
+    const bool pay = mentions({"收款码", "付款码", "支付宝码", "支付宝二维码", "微信收款", "二号二维码", "2号二维码"});
+    const bool home = mentions({"主页二维码", "主页码", "抖音二维码", "抖音码", "b站二维码",
+                                "名片二维码", "名片码", "三号二维码", "3号二维码"});
+    const bool contact = mentions({"微信二维码", "微信码", "加好友二维码", "一号二维码", "1号二维码"});
+    const bool generic = mentions({"二维码"});
+    if (!(pair || pay || home || contact || generic)) return;
+
+    const bool hide = ContainsAny(words, {"关闭", "关掉", "隐藏", "退出", "收起"});
+    const bool show = bare || ContainsAny(words, {"显示", "打开", "展示", "出示", "亮出", "亮一下", "给我看",
+                                                  "让我看", "调出", "呼出", "看token", "帮我扫码配对", "请扫码配对"});
+    auto& bridge = TomSpiBridge::GetInstance();
+    if (!negative && !question && hide) {
+        ESP_LOGI(TAG, "voice QR intent: hide info");
+        bridge.ExecuteCommand("SYS:HIDE_INFO");
+        return;
+    }
+    if (negative || question || !show) return;
+    if (pair + pay + home + contact > 1) return;  // 多个二维码同时提到，交给云端澄清
+    if (pair || (generic && ContainsAny(words, {"配对", "配队"}))) {
+        ESP_LOGI(TAG, "voice QR intent: show pairing token");
+        bridge.ExecuteCommand("SYS:SHOW_TOKEN");
+    } else if (pay) {
+        ESP_LOGI(TAG, "voice QR intent: show slot 2 (payment)");
+        bridge.ExecuteCommand("SYS:SHOW_QR:2");
+    } else if (home) {
+        ESP_LOGI(TAG, "voice QR intent: show slot 3 (homepage)");
+        bridge.ExecuteCommand("SYS:SHOW_QR:3");
+    } else if (contact) {
+        ESP_LOGI(TAG, "voice QR intent: show slot 1 (contact)");
+        bridge.ExecuteCommand("SYS:SHOW_QR:1");
+    } else {
+        ESP_LOGI(TAG, "voice QR intent: show first saved slot");
+        bridge.ExecuteCommand("SYS:SHOW_QR");
+    }
+}
+
 // 小智对话文本 → TomIdleFace 唱歌眼触发（原 TomOne 由 TomSync::OnUserText / OnAssistantText 完成）。
 // 没有真实屏幕 UI，仅为捕获文本事件（role="user"/"assistant"）。
 class Snc73200Display : public NoDisplay {
@@ -80,6 +159,7 @@ public:
     void SetChatMessage(const char* role, const char* content) override {
         if (!role || !content || !content[0]) return;
         if (std::strcmp(role, "user") == 0) {
+            HandleVoiceQrIntent(content);
             TomIdleFace::GetInstance().FeedUserText(content);
         } else if (std::strcmp(role, "assistant") == 0) {
             TomIdleFace::GetInstance().FeedAssistantText(content);
@@ -115,6 +195,11 @@ private:
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
+                return;
+            }
+            // 复读机激活中：短按退出复读机，恢复小智与唤醒词（TomOne F2；避免与复读机抢 mic/speaker）
+            if (TomRepeater::GetInstance().IsActive()) {
+                TomRepeater::GetInstance().Stop();
                 return;
             }
             // 手动 LCD（照片/纯色）显示中：短按退出 live，恢复眼睛
@@ -255,6 +340,23 @@ private:
 
         // 常供电：不让 Bridge 的 IdleTaskLoop 自动关机
         bridge.SetAutoOffBusyCallback([]() { return true; });
+        // 显式 POWER:OFF（MCP run_command）时的 3 段式优雅关机回调（对齐 TomOne）
+        bridge.SetPowerOffStateCallback([]() -> int {
+            auto st = Application::GetInstance().GetDeviceState();
+            if (st == kDeviceStateSpeaking || st == kDeviceStateNotifying) return 2;
+            if (st == kDeviceStateListening || st == kDeviceStateConnecting) return 1;
+            return 0;
+        });
+        bridge.SetPowerOffPreCleanCallback([]() {
+            g_snc_manual_lcd_hold.store(false);
+            TomIdleFace::GetInstance().Exit(true);
+            TomIdleFace::GetInstance().HideInfo();
+            if (TomRepeater::GetInstance().IsActive()) TomRepeater::GetInstance().Stop();
+            auto& app = Application::GetInstance();
+            app.CloseAudioChannel();
+            app.GetAudioService().EnableVoiceProcessing(false);
+            app.GetAudioService().EnableWakeWordDetection(false);
+        });
         bridge.Initialize();
 
         smarttoy::Callbacks smart_cbs;

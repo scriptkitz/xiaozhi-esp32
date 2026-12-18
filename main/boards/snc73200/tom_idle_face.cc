@@ -754,7 +754,6 @@ void TomIdleFace::ShowUserQr(const std::string& payload, const std::string& labe
 
 bool TomIdleFace::IsNightHoursNow() const {
     if (!night_en_.load()) return false;
-    auto& app = Application::GetInstance();
     if (!ServerTimeReady()) return false;
     time_t t_now = time(nullptr);
     struct tm tm_loc{};
@@ -1793,6 +1792,7 @@ void TomIdleFace::Tick() {
 // ---- Radiant Starlight Stage：原 TomSync::OnUserText / OnAssistantText / ArmSingStage 的最小子集 ----
 void TomIdleFace::ArmSingStage(bool en) {
     if (en) {
+        sing_turn_blocked_.store(false);  // 显式武装（MCP sing_fx / 助手 cue）优先解除本轮 block
         sing_expire_us_.store(esp_timer_get_time() + 25000000LL);
         sing_stage_armed_.store(true);
     } else {
@@ -1835,6 +1835,7 @@ void TomIdleFace::FeedOutputPcmLevel(const int16_t* pcm, size_t n) {
 
 void TomIdleFace::FeedUserText(const std::string& text) {
     if (text.empty()) return;
+    sing_turn_blocked_.store(false);  // 新一轮用户输入先解除上一轮的“别唱”block（TomSync [U3]）
     static const char* kBlockWords[] = {
         "别唱", "不要唱", "停唱", "停止", "闭嘴", "别放", "不要放",
         "暂停", "不要播", "别播", "停播", "诗", "故事", "新闻", "天气", "有声书", "相声",
@@ -1842,6 +1843,7 @@ void TomIdleFace::FeedUserText(const std::string& text) {
     };
     for (const char* w : kBlockWords) {
         if (text.find(w) != std::string::npos) {
+            sing_turn_blocked_.store(true);
             ArmSingStage(false);
             return;
         }
@@ -1863,7 +1865,7 @@ void TomIdleFace::FeedUserText(const std::string& text) {
 }
 
 void TomIdleFace::FeedAssistantText(const std::string& text) {
-    if (text.empty()) return;
+    if (text.empty() || sing_turn_blocked_.load()) return;  // 本轮被“别唱/停止…”block 后不再被音乐 cue 武装
     static const char* kMusicCues[] = {
         "♪", "♫", "🎵", "🎶", "正在播放", "为你播放", "开始播放", "请欣赏", "为你唱", "给你唱"
     };

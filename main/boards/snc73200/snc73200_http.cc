@@ -1,6 +1,6 @@
 // SNC73200 板载 HTTP 控制接口（精简移植自 TomOne-V27 talking_tom_v27_board.cc）
 // 端口 8080（避开小智配网 AP 的 :80 与 ctrl 32768），鉴权：X-Tom-Token 头或 ?k=。
-// 新功能：/api/status /api/cmd /api/lcd/{solid,jpeg,exit} /api/qr /api/upload。
+// 接口：/api/status /api/cmd /api/lcd/{solid,jpeg,exit} /api/qr /api/upload /api/mic_wav。
 
 #include "snc73200_http.h"
 
@@ -16,6 +16,7 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <nvs.h>
@@ -460,6 +461,51 @@ bool ExtractMultipartFileInPlace(uint8_t* buf, size_t total_len, const char* con
     return true;
 }
 
+// ---- Upload Turbo（移植自 TomOne v1.8.13.21）：上传期间关 Wi-Fi 节能 + 暂停 WakeNet/MIC ----
+// 目的：/api/upload 是 HTTP 收包 + 大块 SPI 写 73200 的长事务，上传时唤醒词/麦克风和对话会抢 SPI；
+// 这里做单请求作用域的简化版（TomOne 原版是 4.5s 批量窗口 + ForceStopChatToIdleSync）。
+struct UploadTurboGuard {
+    bool active = false;
+    TomSpiBridge* bridge = nullptr;
+
+    void Enter(TomSpiBridge& b) {
+        if (active) return;
+        bridge = &b;
+        auto& app = Application::GetInstance();
+        // 先把进行中的对话/语音通道收回 Idle，避免上传期间继续收发音频
+        const DeviceState st = app.GetDeviceState();
+        if (st == kDeviceStateConnecting || st == kDeviceStateListening ||
+            st == kDeviceStateSpeaking || st == kDeviceStateNotifying) {
+            app.CloseAudioChannel();
+            for (int i = 0; i < 80 && app.GetDeviceState() != kDeviceStateIdle; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+        active = true;
+        ESP_LOGI(TAG, "Upload turbo on (WIFI_PS_NONE + pause WakeNet/MIC)");
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        app.GetAudioService().EnableWakeWordDetection(false);
+        bridge->SetMicEnabled(false);
+    }
+
+    void Exit() {
+        if (!active) return;
+        active = false;
+        ESP_LOGI(TAG, "Upload turbo off -> restore WIFI_PS_MIN_MODEM, MIC & WakeNet");
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if (bridge) {
+            bridge->FlushMicPcm();
+            bridge->SetMicEnabled(true);
+        }
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateIdle) {
+            app.GetAudioService().EnableWakeWordDetection(true);
+        }
+    }
+
+    ~UploadTurboGuard() { Exit(); }
+};
+
 // ---------------- HTTP handlers ----------------
 esp_err_t StatusHandler(httpd_req_t* req) {
     if (!CheckHttpAuth(req)) return ESP_FAIL;
@@ -723,6 +769,8 @@ esp_err_t UploadAssetHandler(httpd_req_t* req) {
     // 上传前停掉复读机/表盘
     if (TomRepeater::GetInstance().IsActive()) TomRepeater::GetInstance().Stop();
     TomIdleFace::GetInstance().Exit(true);
+    UploadTurboGuard turbo;
+    turbo.Enter(bridge);
     int got = RecvBody(req, buf, cap);
     if (got <= 0) {
         bridge.ReleaseUploadBuffer();
@@ -774,6 +822,43 @@ esp_err_t UploadAssetHandler(httpd_req_t* req) {
         default:
             return send_plain("500 Internal Server Error", TomSpiBridge::SonixWriteResultName(res));
     }
+}
+
+// /api/mic_wav：抓取一段 73200 MIC PCM（0x5363，16k/mono/s16）封装成 WAV，用于上机验证 MIC 链路/增益。
+esp_err_t MicWavHandler(httpd_req_t* req) {
+    if (!CheckHttpAuth(req)) return ESP_FAIL;
+    constexpr int kSamples = 24000;  // 1.5 s @16k
+    int16_t* pcm = static_cast<int16_t*>(
+        heap_caps_malloc(kSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!pcm) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    int got = TomSpiBridge::GetInstance().CaptureMicWav(pcm, kSamples, 3000);
+    if (got < 0) got = 0;
+    const uint32_t data_bytes = static_cast<uint32_t>(got) * 2U;
+    const uint32_t riff_size = 36U + data_bytes;
+    uint8_t hdr[44] = {
+        'R', 'I', 'F', 'F',
+        (uint8_t)(riff_size & 0xFF), (uint8_t)((riff_size >> 8) & 0xFF),
+        (uint8_t)((riff_size >> 16) & 0xFF), (uint8_t)((riff_size >> 24) & 0xFF),
+        'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        0x80, 0x3E, 0, 0,   // 16000 Hz
+        0x00, 0x7D, 0, 0,   // 32000 B/s
+        2, 0, 16, 0,        // block align 2, 16-bit
+        'd', 'a', 't', 'a',
+        (uint8_t)(data_bytes & 0xFF), (uint8_t)((data_bytes >> 8) & 0xFF),
+        (uint8_t)((data_bytes >> 16) & 0xFF), (uint8_t)((data_bytes >> 24) & 0xFF),
+    };
+    httpd_resp_set_type(req, "audio/wav");
+    httpd_resp_send_chunk(req, reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    if (data_bytes > 0) {
+        httpd_resp_send_chunk(req, reinterpret_cast<const char*>(pcm), data_bytes);
+    }
+    httpd_resp_send_chunk(req, nullptr, 0);
+    free(pcm);
+    ESP_LOGI(TAG, "/api/mic_wav captured %d samples (%u B)", got, (unsigned)data_bytes);
+    return ESP_OK;
 }
 
 }  // namespace
@@ -849,6 +934,7 @@ void Snc73200HttpInit() {
         {"/api/qr", HTTP_GET, QrGetHandler, nullptr},
         {"/api/qr", HTTP_POST, QrPostHandler, nullptr},
         {"/api/upload", HTTP_POST, UploadAssetHandler, nullptr},
+        {"/api/mic_wav", HTTP_GET, MicWavHandler, nullptr},
     };
     for (const auto& u : uris) {
         httpd_register_uri_handler(s_httpd, &u);
